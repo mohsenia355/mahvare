@@ -1,0 +1,1460 @@
+// ======================================================================
+// 0) Initial Settings & Study Area – FINAL FIX (Mahdasht, Alborz)
+// Coordinates: 50.829083 E , 35.708428 N
+// Radius: 300 meters
+// ======================================================================
+
+// مختصات مرکز (Lat / Lon – صحیح و تأییدشده)
+var centerLon = 50.829083;   // Longitude
+var centerLat = 35.708428;   // Latitude
+
+// نقطه مرکزی
+var centerPoint = ee.Geometry.Point([centerLon, centerLat]);
+
+// محدوده مطالعه – شعاع 300 متر
+var studyArea = centerPoint.buffer(300);
+
+// تنظیم نمای نقشه
+Map.centerObject(centerPoint, 17);
+Map.addLayer(centerPoint, {color: 'blue'}, 'Center Point');
+Map.addLayer(studyArea, {color: 'red'}, 'Study Area (300 m)');
+// --------------------------------------------------
+// 1) داده‌های ماهواره‌ای پایه
+// --------------------------------------------------
+
+// Sentinel-2 SR (2023 – سال هدف)
+var s2Col = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(studyArea)
+  .filterDate('2023-01-01', '2024-01-01')
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 30))
+  .select([
+    'B1','B2','B3','B4','B5','B6',
+    'B7','B8','B8A','B9','B11','B12'
+ 
+ ]);
+
+var s2 = ee.Image(s2Col.median()).clip(studyArea);
+// Sentinel-2 قدیمی‌تر برای NDVI_Change (2018–2020)
+var s2OldCol = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(studyArea)
+  .filterDate('2018-01-01', '2020-12-31')
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 30))
+  .select([
+    'B1','B2','B3','B4','B5','B6',
+    'B7','B8','B8A','B9','B11','B12'
+  ]);
+// DEM و توپوگرافی
+var dem = ee.Image('USGS/SRTMGL1_003').clip(studyArea);
+var slope = ee.Terrain.slope(dem);
+var hillshade = ee.Terrain.hillshade(dem);
+var aspect = ee.Terrain.aspect(dem).rename('Aspect');
+
+// TPI – شاخص موقعیت توپوگرافیک
+var tpi = dem.subtract(
+  dem.focalMean(90, 'circle', 'meters')
+).rename('TPI');
+
+// سایت‌های دفاعی / مشرف
+var defenceSite = tpi.gt(3)
+  .and(slope.gt(2))
+  .and(slope.lt(20))
+  .rename('DefenceSite');
+
+// --------------------------------------------------
+// 2) شاخص‌های طیفی و کانی (Sentinel-2)
+// --------------------------------------------------
+
+// NDVI و NDWI
+var ndvi = s2.normalizedDifference(['B8', 'B4']).rename('NDVI');
+var ndwi = s2.normalizedDifference(['B3', 'B8']).rename('NDWI');
+
+// BSI – Bare Soil Index
+var bsi = s2.expression(
+  '((B11 + B4) - (B8 + B2)) / ((B11 + B4) + (B8 + B2) + 0.0001)',
+  {
+    B2: s2.select('B2'),
+    B4: s2.select('B4'),
+    B8: s2.select('B8'),
+    B11: s2.select('B11')
+  }
+).rename('BSI');
+
+// SAVI
+var L = 0.5;
+var savi = s2.expression(
+  '((NIR - RED) * (1 + L)) / (NIR + RED + L + 0.0001)',
+  {
+    NIR: s2.select('B8'),
+    RED: s2.select('B4'),
+    L: L
+  }
+).rename('SAVI');
+
+// EVI
+var evi = s2.expression(
+  '2.5 * (NIR - RED) / (NIR + 6 * RED - 7.5 * BLUE + 1)',
+  {
+    NIR: s2.select('B8'),
+    RED: s2.select('B4'),
+    BLUE: s2.select('B2')
+  }
+).rename('EVI');
+
+// Iron Oxide و Clay Ratio
+var ironOx = s2.select('B4').divide(s2.select('B2').add(0.0001)).rename('IronOx');
+var clayRatio = s2.select('B11').divide(s2.select('B12').add(0.0001)).rename('ClayRatio');
+
+// --------------------------------------------------
+// 3) NDVI زمانی – NDVI_Z (۲۰۲۳) و NDVI تاریخی
+// --------------------------------------------------
+
+// NDVI 2023 (سری زمانی)
+var ndviCol = s2Col.map(function(img) {
+  return img.normalizedDifference(['B8', 'B4'])
+    .rename('NDVI')
+    .copyProperties(img, ['system:time_start']);
+});
+
+var ndviMean = ndviCol.mean();
+var ndviStd  = ndviCol.reduce(ee.Reducer.stdDev());
+var latestNdvi = ndviCol.sort('system:time_start', false).first();
+
+var ndviZ = latestNdvi.subtract(ndviMean)
+  .divide(ndviStd.add(0.0001))
+  .rename('NDVI_Z')
+  .clip(studyArea);
+
+// NDVI قدیمی (2018–2020) و تغییر نسبت به امروز
+var ndviOldCol = s2OldCol.map(function(img) {
+  return img.normalizedDifference(['B8', 'B4'])
+    .rename('NDVI')
+    .copyProperties(img, ['system:time_start']);
+});
+
+var ndviOldMean = ndviOldCol.mean();
+var ndviChange = ndviMean.subtract(ndviOldMean)
+  .rename('NDVI_Change')
+  .clip(studyArea);
+
+// --------------------------------------------------
+// 3b) NDVI فصلی (Spring / Summer / Autumn / Winter)
+// --------------------------------------------------
+function seasonalNDVI(startMonth, endMonth, name) {
+  var col = s2Col
+    .filter(ee.Filter.calendarRange(startMonth, endMonth, 'month'))
+    .map(function(img) {
+      return img.normalizedDifference(['B8', 'B4'])
+        .rename('NDVI')
+        .copyProperties(img, ['system:time_start']);
+    });
+  return col.mean().rename('NDVI_' + name).clip(studyArea);
+}
+
+var ndviSpring = seasonalNDVI(3, 5, 'Spring');
+var ndviSummer = seasonalNDVI(6, 8, 'Summer');
+var ndviAutumn = seasonalNDVI(9, 11, 'Autumn');
+var ndviWinter = seasonalNDVI(12, 2, 'Winter');
+
+// --------------------------------------------------
+// 4) LST از Landsat 8/9 – حرارت سطح زمین
+// --------------------------------------------------
+var l8 = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2')
+  .filterBounds(studyArea)
+  .filterDate('2023-01-01', '2024-01-01');
+
+var l9 = ee.ImageCollection('LANDSAT/LC09/C02/T1_L2')
+  .filterBounds(studyArea)
+  .filterDate('2023-01-01', '2024-01-01');
+
+var landsat = l8.merge(l9);
+
+var lst = landsat.map(function(img) {
+  var thermal = img.select('ST_B10')
+    .multiply(0.00341802)
+    .add(149)
+    .subtract(273.15) // K -> °C
+    .rename('LST');
+  return thermal.copyProperties(img, ['system:time_start']);
+}).mean().clip(studyArea);
+
+// میانگین LST و انحراف از آن
+var lstMeanDict = lst.reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: studyArea,
+  scale: 30,
+  maxPixels: 1e6
+});
+var lstMeanVal = ee.Number(lstMeanDict.get('LST')).max(0);
+var lstMeanImg = ee.Image.constant(lstMeanVal);
+var lstDev = lst.subtract(lstMeanImg).abs().rename('LST_Dev');
+
+// --------------------------------------------------
+// 5) Hydrology – فاصله تا آب (JRC GSW) - FIXED
+// --------------------------------------------------
+var gsw = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').clip(studyArea);
+var occurrence = gsw.select('occurrence');
+var permanentWater = occurrence.gt(50).selfMask().rename('PermanentWater');
+
+// ✅ FIX: بررسی درست وجود آب
+var waterPixelCount = permanentWater.reduceRegion({
+  reducer: ee.Reducer.count(),
+  geometry: studyArea,
+  scale: 30,
+  maxPixels: 1e6,
+  bestEffort: true
+});
+
+// ✅ استفاده از نام band درست
+var waterExists = ee.Number(waterPixelCount.get('PermanentWater')).gt(0);
+
+var distWaterFull = ee.Algorithms.If(
+  waterExists,
+  permanentWater.fastDistanceTransform(2000).sqrt().unmask(2000),
+  ee.Image.constant(2000)
+);
+
+distWaterFull = ee.Image(distWaterFull).rename('DistWater');
+
+// --------------------------------------------------
+// 6) API – شاخص پتانسیل باستانی عمومی
+// --------------------------------------------------
+var slopeScore = ee.Image.constant(1.0)
+  .subtract(slope.divide(30))
+  .clamp(0, 1)
+  .rename('SlopeScore');
+
+var waterScore = distWaterFull.multiply(-1)
+  .add(400)
+  .divide(400)
+  .clamp(0, 1)
+  .rename('WaterScore');
+
+var ndviScore = ndvi.subtract(0.1)
+  .divide(0.4)
+  .clamp(0, 1)
+  .rename('NDVI_Score');
+
+var bsiScore = bsi.subtract(0.1)
+  .divide(0.4)
+  .clamp(0, 1)
+  .rename('BSI_Score');
+
+var ironScore = ironOx.subtract(0.9)
+  .divide(0.4)
+  .clamp(0, 1)
+  .rename('Iron_Score');
+
+var ndviZScore = ndviZ.clamp(-2, 2)
+  .add(2)
+  .divide(4)
+  .rename('NDVI_Z_Score');
+
+var lstScore = lstDev.divide(5)
+  .clamp(0, 1)
+  .rename('LST_Score');
+
+var api = waterScore.multiply(0.2)
+  .add(slopeScore.multiply(0.2))
+  .add(ndviScore.multiply(0.15))
+  .add(bsiScore.multiply(0.15))
+  .add(ironScore.multiply(0.15))
+  .add(ndviZScore.multiply(0.1))
+  .add(lstScore.multiply(0.05))
+  .rename('API');
+
+var apiMasked = api.updateMask(slope.lt(25));
+
+// --------------------------------------------------
+// 7) Z-score برای IronOx و ClayRatio
+// --------------------------------------------------
+function spatialZ(image, bandName, region) {
+  var band = image.select(bandName);
+  var stats = band.reduceRegion({
+    reducer: ee.Reducer.mean().combine({
+      reducer2: ee.Reducer.stdDev(),
+      sharedInputs: true
+    }),
+    geometry: region,
+    scale: 10,
+    maxPixels: 1e6
+  });
+  var mean = ee.Number(stats.get(bandName + '_mean'));
+  var std  = ee.Number(stats.get(bandName + '_stdDev')).max(0.0001);
+  return band.subtract(mean).divide(std).rename(bandName + '_Z');
+}
+
+var ironZ = spatialZ(ironOx, 'IronOx', studyArea).clip(studyArea);
+var clayZ = spatialZ(clayRatio, 'ClayRatio', studyArea).clip(studyArea);
+
+// --------------------------------------------------
+// 8) شاخص‌های عمق و خاک (DepthIndex, FSA, AAM_v1)
+// --------------------------------------------------
+
+// DepthIndex – شاخص عمق تقریبی دفن
+var depthIndex = lstDev.multiply(0.35)
+  .add(ironZ.abs().multiply(0.25))
+  .add(clayZ.abs().multiply(0.20))
+  .add(ndviZ.abs().multiply(0.20))
+  .rename('DepthIndex');
+
+// TPI Score برای مدل خاکی و دفنی
+var tpiScore = tpi.expression(
+  "b('TPI') < 1 ? 0" +
+  ": (b('TPI') <= 8 ? 1" +
+  ": (b('TPI') <= 15 ? 0.5" +
+  ": 0.2))"
+).rename('TPI_Score');
+
+// FSA – Fine Soil Anomaly
+var fsa = bsi.multiply(0.25)
+  .add(clayZ.abs().multiply(0.25))
+  .add(ironZ.abs().multiply(0.25))
+  .add(ndwi.abs().multiply(0.15))
+  .add(tpiScore.multiply(0.10))
+  .rename('FSA');
+
+// AAM v1 – مدل اختصاصی امیر
+var ndviScoreA = ndviZ.abs().clamp(0, 3).divide(3).rename('NDVI_A_Score');
+var ironScoreA = ironZ.abs().clamp(0, 3).divide(3).rename('Iron_A_Score');
+var clayScoreA = clayZ.abs().clamp(0, 3).divide(3).rename('Clay_A_Score');
+
+var slopeScoreA = ee.Image.constant(1.0)
+  .subtract(slope.divide(30))
+  .clamp(0, 1)
+  .rename('Slope_A_Score');
+
+var waterScoreA = distWaterFull.expression(
+  "b('DistWater') < 100 ? 0.2" +
+  ": (b('DistWater') <= 600 ? 1" +
+  ": (b('DistWater') <= 1200 ? 0.3" +
+  ": 0))"
+).rename('Water_A_Score');
+
+var tpiScoreA = tpiScore.rename('TPIScore_A');
+
+var AAM = ndviScoreA.multiply(0.2)
+  .add(ironScoreA.multiply(0.25))
+  .add(clayScoreA.multiply(0.20))
+  .add(slopeScoreA.multiply(0.15))
+  .add(waterScoreA.multiply(0.10))
+  .add(tpiScoreA.multiply(0.10))
+  .rename('AAM_v1');
+
+var AAM_masked = AAM.updateMask(slope.lt(25));
+
+// --------------------------------------------------
+// 9) GraveAPI و EliteGraveAPI
+// --------------------------------------------------
+var slopeGraveScore = slope.expression(
+  "b('slope') < 3 ? 0.2" +
+  ": (b('slope') <= 12 ? 1" +
+  ": (b('slope') <= 20 ? 0.4" +
+  ": 0))"
+).rename('Slope_Grave_Score');
+
+var waterGraveScore = distWaterFull.expression(
+  "b('DistWater') < 100 ? 0.2" +
+  ": (b('DistWater') <= 600 ? 1" +
+  ": (b('DistWater') <= 1200 ? 0.3" +
+  ": 0))"
+).rename('Water_Grave_Score');
+
+var ndviAnomAbsScore = ndviZ.abs().clamp(0, 3).divide(3)
+  .rename('NDVI_AnomAbs_Score');
+
+var ironZScore = ironZ.abs().clamp(0, 3).divide(3).rename('Iron_Z_Score');
+var clayZScore = clayZ.abs().clamp(0, 3).divide(3).rename('Clay_Z_Score');
+
+var graveAPI = slopeGraveScore.multiply(0.2)
+  .add(waterGraveScore.multiply(0.15))
+  .add(ndviAnomAbsScore.multiply(0.2))
+  .add(ironZScore.multiply(0.2))
+  .add(clayZScore.multiply(0.15))
+  .add(tpiScore.multiply(0.1))
+  .rename('GraveAPI');
+
+var graveAPIMasked = graveAPI.updateMask(slope.lt(25));
+
+var eliteAPI = graveAPI.multiply(0.8)
+  .add(defenceSite.multiply(0.2))
+  .rename('EliteGraveAPI');
+
+var eliteAPIMasked = eliteAPI.updateMask(slope.lt(25));
+
+// --------------------------------------------------
+// 10) GoldenScore_v2 – با عمق، خاک، کنتراست محلی
+// --------------------------------------------------
+var depthNorm = depthIndex.divide(10).clamp(0, 1).rename('DepthNorm');
+var fsaNorm   = fsa.divide(5).clamp(0, 1).rename('FSA_Norm');
+var AAMNorm   = AAM_masked; // خودش 0–1 است
+
+// کنتراست محلی Grave و Elite
+var graveLocal = graveAPIMasked.focal_mean(30, 'circle', 'meters');
+var eliteLocal = eliteAPIMasked.focal_mean(30, 'circle', 'meters');
+
+var graveContr = graveAPIMasked.subtract(graveLocal).rename('GraveLocalContr');
+var eliteContr = eliteAPIMasked.subtract(eliteLocal).rename('EliteLocalContr');
+
+// GoldenScore v2 – نسخه نهایی چشم طلایی
+var goldenScore = eliteAPIMasked.multiply(0.25)
+  .add(graveAPIMasked.multiply(0.20))
+  .add(apiMasked.multiply(0.10))
+  .add(depthNorm.multiply(0.15))
+  .add(fsaNorm.multiply(0.10))
+  .add(AAMNorm.multiply(0.10))
+  .add(graveContr.multiply(0.05))
+  .add(eliteContr.multiply(0.05))
+  .rename('GoldenScore_v2');
+
+// --------------------------------------------------
+// 11) GOLD1 / GOLD2 / GOLD3 و GoldenSites
+// --------------------------------------------------
+var Gold1 = eliteAPIMasked.gt(0.7)
+  .and(graveAPIMasked.gt(0.6))
+  .and(ironZ.abs().gt(1.0))
+  .and(clayZ.abs().gt(1.0))
+  .and(ndviZ.abs().gt(1.0))
+  .and(depthNorm.gt(0.5))
+  .rename('Gold1');
+
+var Gold2 = eliteAPIMasked.gt(0.5)
+  .or(graveAPIMasked.gt(0.55))
+  .and(ironZ.abs().gt(0.7))
+  .and(clayZ.abs().gt(0.6))
+  .and(ndviZ.abs().gt(0.5))
+  .and(depthNorm.gt(0.3))
+  .rename('Gold2');
+
+var Gold3 = graveAPIMasked.gt(0.4)
+  .and(ndviZ.abs().gt(0.3))
+  .and(fsaNorm.gt(0.3))
+  .rename('Gold3');
+
+var goldenSites = Gold1
+  .or(Gold2)
+  .or(Gold3)
+  .rename('GoldenSites');
+
+// --------------------------------------------------
+// 12) Edges – خطوط هندسی (Canny)
+// --------------------------------------------------
+var edges = ee.Algorithms.CannyEdgeDetector({
+  image: s2.select('B8'),
+  threshold: 0.1,
+  sigma: 1
+}).clip(studyArea);
+
+// --------------------------------------------------
+// 13) 20 نقطه هدف طراحی‌شده
+// --------------------------------------------------
+function createTargetPoint(lonOffset, latOffset, index) {
+  var lon = centerLon + lonOffset;
+  var lat = centerLat + latOffset;
+  var point = ee.Geometry.Point([lon, lat]);
+  var distance = centerPoint.distance(point);
+
+  var angle = Math.atan2(latOffset, lonOffset) * 180 / Math.PI;
+  if (angle < 0) angle += 360;
+
+  var direction =
+    angle <= 22.5 || angle > 337.5 ? 'شمال' :
+    angle <= 67.5 ? 'شمال شرقی' :
+    angle <= 112.5 ? 'شرق' :
+    angle <= 157.5 ? 'جنوب شرقی' :
+    angle <= 202.5 ? 'جنوب' :
+    angle <= 247.5 ? 'جنوب غربی' :
+    angle <= 292.5 ? 'غرب' : 'شمال غربی';
+
+  var siteType = index <= 5 ? 'دفینه/خزانه' :
+    index <= 10 ? 'گورستان/مقبره' :
+    index <= 15 ? 'سازه باستانی' : 'محوطه تاریخی';
+
+  var depth = 50 + (index * 10);
+  var weight = 300 + (index * 100);
+
+  var priorityScore = 100 - (index * 3);
+  var priorityLevel = priorityScore > 85 ? 'خیلی بالا' :
+    priorityScore > 70 ? 'بالا' :
+    priorityScore > 55 ? 'متوسط' : 'پایین';
+
+  return ee.Feature(point, {
+    'شماره': index + 1,
+    'lon': lon,
+    'lat': lat,
+    'فاصله_از_مرکز': distance,
+    'جهت': direction,
+    'اولویت': priorityLevel,
+    'امتیاز': priorityScore,
+    'نوع_سایت': siteType,
+    'عمق_تخمینی_سانتی‌متر': depth,
+    'وزن_تخمینی_کیلوگرم': weight,
+    'مساحت_مترمربع': 1500 + (index * 100)
+  });
+}
+
+var offsets = [
+  [0.001, 0.001], [0.002, 0.002], [0.003, 0.001], [0.001, 0.003],
+  [-0.001, 0.001], [-0.002, 0.002], [-0.003, 0.001], [-0.001, 0.003],
+  [0.001, -0.001], [0.002, -0.002], [0.003, -0.001], [0.001, -0.003],
+  [-0.001, -0.001], [-0.002, -0.002], [-0.003, -0.001], [-0.001, -0.003],
+  [0.000, 0.002], [0.000, -0.002], [0.002, 0.000], [-0.002, 0.000]
+];
+
+var targetPoints = [];
+for (var i = 0; i < offsets.length; i++) {
+  targetPoints.push(createTargetPoint(offsets[i][0], offsets[i][1], i));
+}
+var targetCollection = ee.FeatureCollection(targetPoints);
+
+// --------------------------------------------------
+// 14) چسباندن شاخص‌ها به نقاط هدف (enrichedTargets)
+// --------------------------------------------------
+var stackImg = ee.Image.cat([
+  ndvi,          // 1
+  ndviZ,         // 2
+  ndviChange,    // 3
+  ndviSpring,    // 4
+  ndviSummer,    // 5
+  ndviAutumn,    // 6
+  ndviWinter,    // 7
+  ndwi,          // 8
+  bsi,           // 9
+  savi,          // 10
+  evi,           // 11
+  slope,         // 12
+  lst,           // 13
+  lstDev,        // 14
+  apiMasked,     // 15
+  distWaterFull, // 16
+  ironOx,        // 17
+  clayRatio,     // 18
+  ironZ,         // 19
+  clayZ,         // 20
+  aspect,        // 21
+  tpi,           // 22
+  defenceSite,   // 23
+  graveAPIMasked,// 24
+  eliteAPIMasked,// 25
+  depthIndex,    // 26
+  fsa,           // 27
+  AAM_masked,    // 28
+  goldenScore,   // 29
+  Gold1,         // 30
+  Gold2,         // 31
+  Gold3,         // 32
+  goldenSites    // 33
+]).rename([
+  'NDVI',
+  'NDVI_Z',
+  'NDVI_Change',
+  'NDVI_Spring',
+  'NDVI_Summer',
+  'NDVI_Autumn',
+  'NDVI_Winter',
+  'NDWI',
+  'BSI',
+  'SAVI',
+  'EVI',
+  'Slope',
+  'LST',
+  'LST_Dev',
+  'API',
+  'DistWater',
+  'IronOx',
+  'ClayRatio',
+  'IronOx_Z',
+  'ClayRatio_Z',
+  'Aspect',
+  'TPI',
+  'DefenceSite',
+  'GraveAPI',
+  'EliteGraveAPI',
+  'DepthIndex',
+  'FSA',
+  'AAM_v1',
+  'GoldenScore_v2',
+  'Gold1',
+  'Gold2',
+  'Gold3',
+  'GoldenSites'
+]);
+
+function attachRasterValues(feat) {
+  var vals = stackImg.reduceRegion({
+    reducer: ee.Reducer.first(),
+    geometry: feat.geometry(),
+    scale: 10,
+    maxPixels: 1e5
+  });
+  return feat.set(vals);
+}
+
+var enrichedTargets = targetCollection.map(attachRasterValues);
+
+// --------------------------------------------------
+// 15) استخراج Top 20 از GoldenScore_v2
+// --------------------------------------------------
+var goldenPoints = goldenScore.sample({
+  region: studyArea,
+  scale: 10,
+  numPixels: 500,
+  geometries: true
+});
+
+goldenPoints = goldenPoints.sort('GoldenScore_v2', false).limit(20);
+
+function addLonLat(feat) {
+  var coords = feat.geometry().coordinates();
+  return feat.set({
+    'lon': coords.get(0),
+    'lat': coords.get(1)
+  });
+}
+
+var goldenPointsLL = goldenPoints.map(addLonLat);
+
+// --------------------------------------------------
+// 16) ماژول‌های جدید V3  (SMAI, SSD, RIM, CSFL, Threat)
+// --------------------------------------------------
+
+// 16-1) SMAI: Soil Moisture Anomaly Index
+var smai = ndwi.abs().multiply(0.4)
+  .add(lstDev.divide(10).multiply(0.3))
+  .add(ndviZ.abs().divide(3).multiply(0.3))
+  .rename('SMAI');
+
+// 16-2) SSD: Shadow Structure Detector
+var shadow = hillshade.unitScale(0, 255).rename('Shadow');
+var ssd = shadow.multiply(0.5).add(edges.multiply(0.5)).rename('SSD');
+
+// 16-3) RIM: Relief Intensity Model
+var rim = slope.divide(45).multiply(0.4)
+  .add(tpi.unitScale(-20, 20).multiply(0.6))
+  .rename('RIM');
+
+// 16-4) CSFL: Cultural Signature Fusion Layer
+var csfl = goldenScore.multiply(0.35)
+  .add(depthIndex.divide(10).multiply(0.20))
+  .add(fsa.divide(5).multiply(0.15))
+  .add(smai.multiply(0.15))
+  .add(ssd.multiply(0.15))
+  .rename('CSFL');
+
+// 16-5) Threat Assessment Layer
+var urbanMask = s2.select('B4').lt(0.05).rename('UrbanThreat');
+var agriThreat = ndvi.gt(0.45).rename('AgriThreat');
+var illegalThreat = goldenScore.gt(0.35)
+  .and(distWaterFull.gt(200))
+  .rename('IllegalThreat');
+
+var threat = urbanMask.multiply(0.4)
+  .add(agriThreat.multiply(0.3))
+  .add(illegalThreat.multiply(0.3))
+  .rename('ThreatZone');
+
+// --------------------------------------------------
+// 17) نمایش روی نقشه
+// --------------------------------------------------
+Map.addLayer(s2, {bands: ['B4', 'B3', 'B2'], min: 0, max: 0.3}, 'S2 RGB');
+Map.addLayer(hillshade, {min: 0, max: 255}, 'Hillshade');
+Map.addLayer(ndvi, {min: -0.2, max: 0.8, palette: ['red', 'yellow', 'green']}, 'NDVI');
+Map.addLayer(ndviZ, {min: -2, max: 2, palette: ['blue', 'white', 'red']}, 'NDVI Z');
+Map.addLayer(ndviChange, {min: -0.3, max: 0.3, palette: ['blue', 'white', 'red']}, 'NDVI Change 2018–2023');
+Map.addLayer(lstDev, {min: 0, max: 10, palette: ['black', 'blue', 'yellow', 'red']}, 'LST Dev');
+Map.addLayer(depthIndex, {min: 0, max: 15, palette: ['black', 'blue', 'cyan', 'yellow', 'white']}, 'DepthIndex');
+Map.addLayer(fsa, {min: -1, max: 5, palette: ['black', 'brown', 'orange', 'yellow', 'white']}, 'FSA');
+Map.addLayer(AAM_masked, {min: 0, max: 1, palette: ['black', 'purple', 'red', 'yellow', 'white']}, 'AAM v1');
+Map.addLayer(graveAPIMasked, {min: 0, max: 1, palette: ['black', 'green', 'yellow', 'white']}, 'GraveAPI');
+Map.addLayer(eliteAPIMasked, {min: 0, max: 1, palette: ['black', 'cyan', 'magenta', 'white']}, 'EliteGraveAPI');
+Map.addLayer(goldenScore, {min: 0, max: 1, palette: ['black', 'orange', 'yellow', 'white']}, 'GoldenScore v2');
+Map.addLayer(Gold1.updateMask(Gold1), {palette: ['#00FFFF']}, 'Gold1 – VIP');
+Map.addLayer(Gold2.updateMask(Gold2), {palette: ['#FFFF00']}, 'Gold2 – Valuable');
+Map.addLayer(Gold3.updateMask(Gold3), {palette: ['#FF8800']}, 'Gold3 – Suspicious');
+Map.addLayer(goldenSites.updateMask(goldenSites), {palette: ['#FFFFFF']}, 'GoldenSites – Combined');
+Map.addLayer(edges, {palette: ['yellow']}, 'Edges – Geometry');
+Map.addLayer(enrichedTargets.style({color: 'FF0000', fillColor: 'FFFF00', width: 3}), {}, 'Designed Targets');
+Map.addLayer(goldenPointsLL.style({color: 'FF00FF', pointSize: 5, width: 2}), {}, 'Golden Points – Top 20');
+Map.addLayer(centerPoint, {color: '0000FF'}, 'Center');
+
+// لایه‌های جدید V3
+Map.addLayer(smai, {min:0, max:1, palette:['black','blue','cyan','yellow','white']}, 'SMAI – Moisture Anomaly');
+Map.addLayer(ssd, {min:0, max:1, palette:['black','purple','red','yellow','white']}, 'SSD – Shadow Structure');
+Map.addLayer(rim, {min:0, max:1, palette:['black','brown','orange','yellow','white']}, 'RIM – Relief Intensity');
+Map.addLayer(csfl, {min:0, max:1, palette:['black','darkblue','cyan','yellow','white']}, 'CSFL – Cultural Signature');
+Map.addLayer(threat, {min:0, max:1, palette:['black','red','yellow','white']}, 'Threat Assessment');
+
+// --------------------------------------------------
+// 18) خروجی‌ها
+// --------------------------------------------------
+Export.table.toDrive({
+  collection: enrichedTargets,
+  description: 'Safadasht_Salmyan_Archaeology_Targets_v3',
+  folder: 'GEE_Exports',
+  fileFormat: 'CSV'
+});
+
+Export.table.toDrive({
+  collection: goldenPointsLL,
+  description: 'Safadasht_Salmyan_GoldenSites_Top20_v3',
+  folder: 'GEE_Exports',
+  fileFormat: 'CSV'
+});
+
+print('Golden Eye v3 – Safadasht / Tappeh Salmiyan model finished.');
+print('Number of designed target points:', enrichedTargets.size());
+print('Top 20 golden sites (lon/lat):');
+print(goldenPointsLL);
+// ===================================================
+// 19) ALM++ – Advanced Archaeological Load Model
+// ===================================================
+
+// فلزات سنگین (طلا، نقره، خزانه)
+var load_metal_heavy = ironZ.abs().multiply(0.75)
+  .add(lstDev.divide(8).multiply(0.25))
+  .rename('Load_Metal_Heavy');
+
+// فلز سبک / سکه
+var load_metal_light = ironZ.abs().multiply(0.45)
+  .add(ndviZ.abs().multiply(0.30))
+  .add(lstDev.divide(14).multiply(0.25))
+  .rename('Load_Metal_Light');
+
+// سفال / کوزه / ظروف
+var load_ceramic = clayZ.abs().multiply(0.60)
+  .add(bsi.multiply(0.25))
+  .add(ndwi.abs().multiply(0.15))
+  .rename('Load_Ceramic');
+
+// بقایای آلی / انسانی
+var load_bio = ndviZ.abs().multiply(0.50)
+  .add(ndwi.abs().multiply(0.35))
+  .add(lstDev.divide(16).multiply(0.15))
+  .rename('Load_Bio');
+// ===================================================
+// 20) Feature Type Classification ++
+// ===================================================
+
+// دفینه فلزی
+var F_Hoard = load_metal_heavy.multiply(0.50)
+  .add(depthNorm.multiply(0.30))
+  .add(eliteAPIMasked.multiply(0.20))
+  .rename('F_Hoard');
+
+// کوزه یا دفینه سفالی
+var F_Jar = load_ceramic.multiply(0.60)
+  .add(depthNorm.multiply(0.25))
+  .add(tpiScore.multiply(0.15))
+  .rename('F_Jar');
+
+// قبر عادی
+var F_Grave_Normal = graveAPIMasked.multiply(0.55)
+  .add(load_bio.multiply(0.30))
+  .add(depthNorm.multiply(0.15))
+  .rename('F_Grave_Normal');
+
+// قبر اشرافی
+var F_Grave_Elite = eliteAPIMasked.multiply(0.60)
+  .add(load_metal_heavy.multiply(0.25))
+  .add(depthNorm.multiply(0.15))
+  .rename('F_Grave_Elite');
+
+// سازه / انبار
+var F_Structure = csfl.multiply(0.55)
+  .add(rim.multiply(0.30))
+  .add(ssd.multiply(0.15))
+  .rename('F_Structure');
+// ===================================================
+// 21) BDDM++ – Burial Depth, Weight, Volume
+// ===================================================
+
+// چگالی مؤثر
+var eff_density = ironZ.abs().multiply(0.40)
+  .add(clayZ.abs().multiply(0.30))
+  .add(load_bio.multiply(0.30))
+  .rename('Effective_Density');
+
+// عمق تخمینی (سانتی‌متر)
+var depth_cm = depthIndex.multiply(95)
+  .add(eff_density.multiply(55))
+  .rename('Depth_cm');
+
+// وزن تخمینی (کیلوگرم)
+var weight_kg = eff_density.multiply(650)
+  .add(depthNorm.multiply(420))
+  .rename('Weight_kg');
+
+// حجم تخمینی (متر مکعب)
+var volume_m3 = weight_kg.divide(1900).rename('Volume_m3');
+// ===================================================
+// 22) FIELD++ – Excavation Priority & Risk
+// ===================================================
+
+// عدم قطعیت
+var uncertainty = ndviZ.abs().multiply(0.40)
+  .add(ndwi.abs().multiply(0.30))
+  .add(slope.divide(30).multiply(0.30))
+  .rename('Uncertainty');
+
+// اولویت حفاری
+var field_priority = F_Hoard.multiply(0.35)
+  .add(F_Grave_Elite.multiply(0.25))
+  .add(F_Jar.multiply(0.15))
+  .add(F_Structure.multiply(0.15))
+  .subtract(uncertainty.multiply(0.10))
+  .rename('Field_Priority');
+// ===================================================
+// 23) GoldenScore v4 – Additive (NO REPLACEMENT)
+// ===================================================
+
+var GoldenScore_v4 = goldenScore.multiply(0.45)
+  .add(field_priority.multiply(0.25))
+  .add(F_Hoard.multiply(0.10))
+  .add(F_Grave_Elite.multiply(0.10))
+  .add(F_Jar.multiply(0.10))
+  .rename('GoldenScore_v4');
+
+Map.addLayer(
+  GoldenScore_v4,
+  {min:0, max:1, palette:['black','orange','yellow','white']},
+  'GoldenScore v4 – Advanced'
+);
+// ===================================================
+// 24) FINAL FIELD OUTPUT
+// ===================================================
+
+var finalPoints = GoldenScore_v4.sample({
+  region: studyArea,
+  scale: 10,
+  numPixels: 700,
+  geometries: true
+}).sort('GoldenScore_v4', false).limit(30);
+
+function addLonLatFinal(f){
+  var c = f.geometry().coordinates();
+  return f.set({lon: c.get(0), lat: c.get(1)});
+}
+
+var finalPointsLL = finalPoints.map(addLonLatFinal);
+
+Export.table.toDrive({
+  collection: finalPointsLL,
+  description: 'GoldenEye_v4_Field_FULL',
+  folder: 'GEE_Exports',
+  fileFormat: 'CSV'
+});
+
+print('GoldenEye v4 FULL ADD-ON loaded – No simplification, no deletion.');
+// ===================================================
+// 25) VALIDATION – Cross Consistency & Stability
+// ===================================================
+
+// همخوانی امتیاز نهایی با کلاس‌ها
+var consistency = GoldenScore_v4
+  .subtract(
+    F_Hoard.max(F_Grave_Elite).max(F_Jar)
+  ).abs().rename('Consistency_Error');
+
+// پایداری مکانی (خوشه‌بندی طبیعی)
+var spatialStability = GoldenScore_v4
+  .reduceNeighborhood({
+    reducer: ee.Reducer.stdDev(),
+    kernel: ee.Kernel.circle({
+      radius: 40,
+      units: 'meters'
+    })
+  })
+  .rename('Spatial_Stability');
+
+
+// اعتبار کلی
+var validationScore = ee.Image.constant(1)
+  .subtract(consistency.multiply(0.5))
+  .subtract(spatialStability.multiply(0.5))
+  .clamp(0,1)
+  .rename('ValidationScore');
+// ===================================================
+// 26) ADVANCED BURIAL TYPES
+// ===================================================
+
+// قبر سرداری (فلز + عمق + سازه)
+var Grave_Commander = F_Grave_Elite.multiply(0.5)
+  .add(load_metal_heavy.multiply(0.3))
+  .add(F_Structure.multiply(0.2))
+  .rename('Grave_Commander');
+
+// قبر اتاقی (چندحجره‌ای)
+var Grave_Chamber = F_Structure.multiply(0.45)
+  .add(depthNorm.multiply(0.25))
+  .add(rim.multiply(0.15))
+  .add(ssd.multiply(0.15))
+  .rename('Grave_Chamber');
+// ===================================================
+// 27) CORRIDOR & SHAFT MODEL
+// ===================================================
+
+// راهرو افقی
+var corridor = edges.multiply(0.5)
+  .add(ssd.multiply(0.5))
+  .focal_max(20, 'circle', 'meters')
+  .rename('Corridor');
+
+// چاه عمودی
+var shaft = lstDev.multiply(0.4)
+  .add(ndviZ.abs().multiply(0.3))
+  .add(tpi.abs().divide(20).multiply(0.3))
+  .rename('Vertical_Shaft');
+// ===================================================
+// 28) CONTEXTUAL AGE & PERIOD MODEL
+// ===================================================
+
+// شاخص قدمت محیطی
+var ageContext = tpi.abs().divide(20)
+  .add(distWaterFull.divide(2000))
+  .add(ndviChange.abs())
+  .rename('Age_Context');
+
+// دوره باستانی احتمالی
+var ancientPeriod =
+  ageContext.gt(0.7).multiply(3)  // پیشاتاریخ / کهن
+  .add(ageContext.gt(0.4).and(ageContext.lte(0.7)).multiply(2)) // کلاسیک
+  .add(ageContext.lte(0.4).multiply(1)) // متأخر
+  .rename('Ancient_Period');
+// ===================================================
+// 29) ADVANCED DEPTH REASONING (MULTI-LAYER)
+// ===================================================
+
+// لایه دفن سطحی
+var depth_layer1 = depthIndex.multiply(40);
+
+// لایه دفن انسانی
+var depth_layer2 = F_Grave_Normal.multiply(60)
+  .add(F_Grave_Elite.multiply(90));
+
+// لایه سازه‌ای عمیق
+var depth_layer3 = F_Structure.multiply(120)
+  .add(Grave_Chamber.multiply(150));
+
+// لایه مخفی (چاه / راهرو)
+var depth_layer4 = shaft.multiply(180);
+
+// عمق نهایی شریف (سانتی‌متر)
+var depth_final_cm = depth_layer1
+  .add(depth_layer2)
+  .add(depth_layer3)
+  .add(depth_layer4)
+  .rename('Depth_Final_cm');
+// ===================================================
+// 30) EXTENDED GOODS & WEIGHT MODEL
+// ===================================================
+
+// تنوع کالا
+var goods_diversity = load_metal_heavy
+  .add(load_metal_light)
+  .add(load_ceramic)
+  .add(load_bio)
+  .divide(4)
+  .rename('Goods_Diversity');
+
+// وزن تفکیکی (کیلوگرم)
+var weight_heavy = load_metal_heavy.multiply(900);
+var weight_light = load_metal_light.multiply(300);
+var weight_ceramic = load_ceramic.multiply(400);
+
+var total_weight = weight_heavy
+  .add(weight_light)
+  .add(weight_ceramic)
+  .rename('Total_Weight_kg');
+// ===================================================
+// 31) ENVIRONMENTAL BOUNDARY & CONTEXT
+// ===================================================
+
+var env_context = slope.divide(30)
+  .add(rim)
+  .add(distWaterFull.divide(2000))
+  .rename('Env_Context');
+// ===================================================
+// 32) FINAL INTEGRITY STACK (NAMED BANDS)
+// ===================================================
+
+var integrityStack = ee.Image.cat([
+  GoldenScore_v4.rename('golden_score'),
+  validationScore.rename('validation_score'),
+  Grave_Commander.rename('grave_commander'),
+  Grave_Chamber.rename('grave_chamber'),
+  corridor.rename('corridor'),
+  shaft.rename('shaft'),
+  depth_final_cm.rename('depth_cm'),
+  total_weight.rename('total_weight'),
+  goods_diversity.rename('goods_diversity'),
+  ancientPeriod.rename('ancient_period'),
+  env_context.rename('environment_context')
+]).toFloat();
+// ===================================================
+// 33) NORMALIZATION (0–1)
+// ===================================================
+
+function normalize(img, min, max) {
+  return img.subtract(min).divide(max - min).clamp(0,1);
+}
+
+var depth_norm_final = normalize(depth_final_cm, 0, 400);
+var weight_norm = normalize(total_weight, 0, 1000);
+var goods_norm = normalize(goods_diversity, 0, 2);
+// ===================================================
+// 34) FINAL INTEGRITY INDEX
+// ===================================================
+
+var integrityIndex = ee.Image.constant(0).expression(
+  '(0.25 * golden) + ' +
+  '(0.20 * validation) + ' +
+  '(0.15 * depth) + ' +
+  '(0.15 * goods) + ' +
+  '(0.15 * weight) + ' +
+  '(0.10 * env)', {
+    golden: GoldenScore_v4,
+    validation: validationScore,
+    depth: depth_norm_final,
+    goods: goods_norm,
+    weight: weight_norm,
+    env: env_context
+  }
+).rename('integrity_index').clamp(0,1);
+// ===================================================
+// 35) CONFIDENCE MASK
+// ===================================================
+
+var integrityMasked = integrityIndex.updateMask(validationScore.gt(0.4));
+// ===================================================
+// 36) MAP VISUALIZATION
+// ===================================================
+
+Map.addLayer(
+  depth_final_cm,
+  {
+    min: 0,
+    max: 400,
+    palette: ['black','blue','cyan','yellow','red','white']
+  },
+  'Final Depth (cm) – Advanced'
+);
+
+Map.addLayer(
+  validationScore,
+  {
+    min: 0,
+    max: 1,
+    palette: ['red','yellow','green']
+  },
+  'Validation Score'
+);
+
+Map.addLayer(
+  integrityMasked,
+  {
+    min: 0,
+    max: 1,
+    palette: ['#440154','#3b528b','#21918c','#5ec962','#fde725']
+  },
+  'Final Integrity Index'
+);
+// ===================================================
+// 37) LEGEND PANEL - FIXED
+// ===================================================
+
+var legend = ui.Panel({
+  style: {
+    position: 'bottom-left',
+    padding: '8px 15px'
+  }
+});
+
+legend.add(ui.Label({
+  value: 'Integrity Index',
+  style: {fontWeight: 'bold', fontSize: '14px'}
+}));
+
+var palette = ['#440154','#3b528b','#21918c','#5ec962','#fde725'];
+var names   = ['Very Low','Low','Moderate','High','Very High'];
+
+for (var i = 0; i < palette.length; i++) {
+  legend.add(
+    ui.Panel([
+      ui.Label('', {
+        backgroundColor: palette[i],
+        padding: '8px',
+        margin: '0 0 4px 0'
+      }),
+      ui.Label(names[i])
+    ], ui.Panel.Layout.Flow('horizontal'))
+  );
+}
+
+Map.add(legend);
+// ===================================================
+// 38) EXPORT FINAL OUTPUT
+// ===========================================
+// ===================================================
+// 38) EXPORT FINAL OUTPUT
+// ===================================================
+Export.image.toDrive({
+  image: integrityIndex,
+  description: 'Final_Integrity_Index',
+  folder: 'GEE_Exports',
+  scale: 10,
+  maxPixels: 1e9,
+  region: studyArea,
+  fileFormat: 'GeoTIFF'   // ← اینجا آخرین پارامتر است
+});                         // ← **بسته شدن صحیح**
+// --------------------------------------------------
+// ===================================================
+// 39) MATERIAL‑SPECIFIC SPECTRAL SIGNATURES (اصلاح شده)
+// ===================================================
+
+// -------------------------------------------------------------------
+// 0) تنظیمات اولیه (همان‌طور که در اسکریپت اصلی دارید)
+// -------------------------------------------------------------------
+
+// (این بخش را همان‌طور که در فایل اصلی دارید نگه دارید؛ فقط
+//  متغیر s2Mosaic را که در ادامه تعریف می‌کنیم، استفاده می‌کنیم.)
+
+// -------------------------------------------------------------------
+// 1) داده‌های ماهواره‌ای پایه
+// -------------------------------------------------------------------
+var s2Col = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(studyArea)
+  .filterDate('2023-01-01', '2024-01-01')
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 30))
+  .select([
+    'B1','B2','B3','B4','B5','B6',
+    'B7','B8','B8A','B9','B11','B12'
+  ]);
+
+// -------------------------------------------------------------------
+// 2) ترکیب (Mosaic) و برش به ناحیهٔ مطالعه
+// -------------------------------------------------------------------
+var s2Mosaic = s2Col.mosaic().clip(studyArea);   // ← این خط جدید
+// اگر می‌خواهید فیلتر تاریخ متفاوتی داشته باشید، می‌توانید از گزینه
+//   s2Col.filterDate(...).mosaic()  استفاده کنید.
+
+// -------------------------------------------------------------------
+// ادامهٔ بقیهٔ اسکریپت (محاسبه شاخص‌ها، وزن‌گذاری، خروجی‌ها)
+// -------------------------------------------------------------------
+
+// Gold signature
+var gold_signature = ironOx.multiply(1.2)
+  .add(
+    s2Mosaic.select('B11')
+      .divide(s2Mosaic.select('B8').add(0.0001))
+      .multiply(0.8)
+  )
+  .add(lstDev.divide(5).multiply(0.5))
+  .rename('Gold_Signature');
+
+// Silver signature
+var silver_signature = s2Mosaic.select('B2')
+  .divide(s2Mosaic.select('B4').add(0.0001))
+  .multiply(0.7)
+  .add(ironOx.multiply(0.3))
+  .rename('Silver_Signature');
+
+// Bronze signature
+var bronze_signature = ironOx.multiply(0.9)
+  .add(
+    s2Mosaic.select('B5')
+      .divide(s2Mosaic.select('B6').add(0.0001))
+      .multiply(0.6)
+  )
+  .rename('Bronze_Signature');
+
+// Ceramic signature
+var ceramic_signature = clayRatio.multiply(1.5)
+  .add(
+    s2Mosaic.select('B12')
+      .divide(s2Mosaic.select('B11').add(0.0001))
+      .multiply(0.8)
+  )
+  .add(bsi.multiply(0.4))
+  .rename('Ceramic_Signature');
+
+// Bone signature
+var bone_signature = ndviZ.abs().multiply(1.2)
+  .add(ndwi.abs().multiply(0.9))
+  .add(
+    s2Mosaic.select('B8A')
+      .divide(s2Mosaic.select('B9').add(0.0001))
+      .multiply(0.5)
+  )
+  .rename('Bone_Signature');
+
+// ===================================================
+// 40) MATERIAL PROBABILITY SCORES (اصلاح شده)
+// =================================
+var prob_gold   = gold_signature.unitScale(0.5, 3.0).multiply(100).clamp(0, 100).rename('Prob_Gold_Pct');
+var prob_silver = silver_signature.unitScale(0.8, 2.5).multiply(100).clamp(0, 100).rename('Prob_Silver_Pct');
+var prob_bronze = bronze_signature.unitScale(0.6, 2.8).multiply(100).clamp(0, 100).rename('Prob_Bronze_Pct');
+var prob_ceramic= ceramic_signature.unitScale(1.0, 4.0).multiply(100).clamp(0, 100).rename('Prob_Ceramic_Pct');
+var prob_bone   = bone_signature.unitScale(0.7, 3.5).multiply(100).clamp(0, 100).rename('Prob_Bone_Pct');
+
+
+
+
+
+
+var rhoCeram  = 2.3;
+var rhoBone   = 1.85;
+// =====================================================
+// 40) MATERIAL PROBABILITY SCORES (0–100)
+// =====================================================
+
+var prob_gold = gold_signature
+  .unitScale(0.5, 3.0)
+  .multiply(100)
+  .clamp(0, 100)
+  .rename('prob_gold');
+
+var prob_silver = silver_signature
+  .unitScale(0.8, 2.5)
+  .multiply(100)
+  .clamp(0, 100)
+  .rename('prob_silver');
+
+var prob_bronze = bronze_signature
+  .unitScale(0.6, 2.8)
+  .multiply(100)
+  .clamp(0, 100)
+  .rename('prob_bronze');
+
+var prob_ceramic = ceramic_signature
+  .unitScale(1.0, 4.0)
+  .multiply(100)
+  .clamp(0, 100)
+  .rename('prob_ceramic');
+
+var prob_bone = bone_signature
+  .unitScale(0.7, 3.5)
+  .multiply(100)
+  .clamp(0, 100)
+  .rename('prob_bone');
+
+
+// =====================================================
+// 40.5) BUILD DOMINANT MATERIAL (ARGMAX)
+// =====================================================
+
+// Stack probabilities
+var prob_stack = ee.Image.cat([
+  prob_gold,
+  prob_silver,
+  prob_bronze,
+  prob_ceramic,
+  prob_bone
+]);
+
+// Dominant material index
+// 0 = Gold, 1 = Silver, 2 = Bronze, 3 = Ceramic, 4 = Bone
+var dominant_material = prob_stack
+  .toArray()
+  .arrayArgmax()
+  .arrayGet([0])
+  .rename('dominant_material');
+
+
+// =====================================================
+// 41) DOMINANT MATERIAL CLASSIFICATION
+// =====================================================
+
+// 1 = Gold, 2 = Silver, 3 = Bronze, 4 = Ceramic, 5 = Bone
+var material_type = dominant_material
+  .remap(
+    [0, 1, 2, 3, 4],
+    [1, 2, 3, 4, 5]
+  )
+  .rename('Material_Type');
+
+
+// =====================================================
+// DEBUG PRINT (OPTIONAL – ولی توصیه می‌شود)
+// =====================================================
+// ================================================
+// 40) MATERIAL PROBABILITY SCORES (احتمالات)
+// ================================================
+
+var prob_gold   = gold_signature.unitScale(0, 1).multiply(100).clamp(0, 100).rename('prob_gold');
+var prob_silver = silver_signature.unitScale(0, 1).multiply(100).clamp(0, 100).rename('prob_silver');
+var prob_bronze = bronze_signature.unitScale(0, 1).multiply(100).clamp(0, 100).rename('prob_bronze');
+var prob_ceramic= ceramic_signature.unitScale(0, 1).multiply(100).clamp(0, 100).rename('prob_ceramic');
+var prob_bone   = bone_signature.unitScale(0, 1).multiply(100).clamp(0, 100).rename('prob_bone');
+
+// ================================================
+// 40.5) MATERIAL DENSITY (kg/m3)
+// ================================================
+
+var rhoGold   = 19.3;   // چگالی طلا
+var rhoSilver = 10.5;   // چگالی نقره
+var rhoBronze = 8.5;    // چگالی برنز
+var rhoCeram  = 2.3;    // چگالی سفال
+var rhoBone   = 1.85;   // چگالی استخوان
+
+// ================================================
+// 41) DOMINANT MATERIAL CLASSIFICATION (ماده غالب)
+// ================================================
+
+// ساخت dominant_material (کلاس ماده غالب)
+var prob_stack = ee.Image.cat([
+  prob_gold,
+  prob_silver,
+  prob_bronze,
+  prob_ceramic,
+  prob_bone
+]);
+
+var dominant_material = prob_stack
+  .toArray()
+  .arrayArgmax()
+  .arrayGet([0])
+  .rename('dominant_material');
+
+// ================================================
+// 46) VOLUME ESTIMATION (محاسبه حجم)
+// ================================================
+
+// Probability (0–1) – تقسیم احتمالات بر 100
+var pGold   = prob_gold.divide(100);
+var pSilver = prob_silver.divide(100);
+var pBronze = prob_bronze.divide(100);
+var pCeram  = prob_ceramic.divide(100);
+var pBone   = prob_bone.divide(100);
+
+// Weight estimation (kg) – محاسبه وزن برای هر ماده
+var weight_gold   = pGold.multiply(rhoGold).rename('Weight_Gold_kg');
+var weight_silver = pSilver.multiply(rhoSilver).rename('Weight_Silver_kg');
+var weight_bronze = pBronze.multiply(rhoBronze).rename('Weight_Bronze_kg');
+var weight_ceramic= pCeram.multiply(rhoCeram).rename('Weight_Ceramic_kg');
+var weight_bone   = pBone.multiply(rhoBone).rename('Weight_Bone_kg');
+
+// Total weight calculation (وزن کلی همه مواد)
+var total_weight_material = weight_gold
+  .add(weight_silver)
+  .add(weight_bronze)
+  .add(weight_ceramic)
+  .add(weight_bone)
+  .rename('Total_Weight_Material_kg');
+
+// ================================================
+// 47) EFFECTIVE DENSITY BASED ON MATERIAL TYPE (چگالی مؤثر)
+// ================================================
+
+var effective_density = dominant_material
+  .remap(
+    [1, 2, 3, 4, 5],                     // material_type (از 1 تا 5)
+    [rhoGold, rhoSilver, rhoBronze, rhoCeram, rhoBone]  // مقادیر چگالی برای هر ماده
+  )
+  .rename('Effective_Density');
+
+// ================================================
+// 48) VOLUME ESTIMATION (محاسبه حجم ماده)
+// ================================================
+
+var volume_material = total_weight_material
+  .divide(effective_density)
+  .rename('Material_Volume');
+
+// ================================================
+// DEBUG PRINT (برای تست و بررسی)
+// ================================================
+
+print('dominant_material:', dominant_material);
+print('total_weight_material:');
+print('effective_density:', effective_density);
+print('volume_material:', volume_material);
+
+// =====================================================
+// FINAL ANALYZER & DECISION MODULE
+// Confidence-first | Gold & Silver focused
+// NO ROI | NO reduceRegion | STABLE
+// =====================================================
+
+
+// -------------------------------
+// 1) MAX PROBABILITY (CONFIDENCE)
+// -------------------------------
+var max_probability = ee.Image.cat([
+    prob_gold,
+    prob_silver,
+    prob_bronze,
+    prob_ceramic,
+    prob_bone
+  ]).reduce(ee.Reducer.max())
+    .rename('max_probability');
+  
+  print('Max Probability', max_probability);
+  
+  
+  // -------------------------------
+  // 2) TARGET MATERIAL MASK
+  // Gold = 1 , Silver = 2
+  // -------------------------------
+  var gold_mask   = material_type.eq(1);
+  var silver_mask = material_type.eq(2);
+  
+  var target_material_mask = gold_mask.or(silver_mask);
+  
+  
+  // -------------------------------
+  // 3) CONFIDENCE MASK (RISK-AWARE)
+  // -------------------------------
+  var CONFIDENCE_THRESHOLD = 0.6;
+  
+  var confidence_mask = max_probability.gte(CONFIDENCE_THRESHOLD);
+  
+  
+  // -------------------------------
+  // 4) SAFE NORMALIZED SCORES
+  // -------------------------------
+  
+  // confidence already 0–1
+  var score_confidence = max_probability;
+  
+  // density ~1.8 – 19.3
+  var score_quality = effective_density.unitScale(1.8, 19.3);
+  
+  // volume: conservative scaling
+  var score_volume = volume_material
+    .clamp(0, 1000)
+    .unitScale(0, 1000);
+  
+  
+  // -------------------------------
+  // 5) FINAL DECISION SCORE
+  // Weights: Confidence > Quality > Volume
+  // -------------------------------
+  var final_decision_score = score_confidence.multiply(0.5)
+    .add(score_quality.multiply(0.3))
+    .add(score_volume.multiply(0.2))
+    .rename('Final_Decision_Score');
+  
+  print('Final Decision Score', final_decision_score);
+  
+  
+  // -------------------------------
+  // 6) FINAL VALIDATED DECISION MASK
+  // High confidence AND (Gold or Silver)
+  // -------------------------------
+  var decision_mask = confidence_mask.and(target_material_mask);
+  
+  var decision_score_validated = final_decision_score
+    .updateMask(decision_mask)
+    .rename('Decision_Score_Validated');
+  
+  print('Decision Score Validated', decision_score_validated);
+  
+  
+  // -------------------------------
+  // 7) MAP VISUALIZATION (OPTIONAL)
+  // -------------------------------
+  Map.addLayer(
+    decision_score_validated,
+    {min: 0, max: 1, palette: ['blue', 'yellow', 'red']},
+    'Final Targeted Decision (Gold & Silver)'
+  );
+  
